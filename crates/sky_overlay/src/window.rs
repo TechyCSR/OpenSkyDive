@@ -51,6 +51,7 @@ pub fn show_overlay_window(
 
     #[cfg(target_os = "linux")]
     {
+        let _ = exclude_from_capture;
         linux_impl::spawn_x11_overlay(bounds, buf, duration_ms, Arc::clone(&closed))?;
     }
 

@@ -12,6 +12,3 @@ tiny-skia = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-x11rb = { workspace = true }

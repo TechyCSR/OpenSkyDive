@@ -41,7 +41,6 @@ windows = { version = "0.62", features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 x11rb = { version = "0.14", features = ["randr", "shape", "shm", "xfixes", "xtest"] }
-zbus = { version = "6", default-features = false, features = ["tokio"] }
 
 [profile.release]
 lto = "thin"
