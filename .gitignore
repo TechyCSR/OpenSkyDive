@@ -1,0 +1,31 @@
+# Rust & Cargo
+/target/
+**/target/
+Cargo.lock.bak
+
+# Node & Frontend
+node_modules/
+**/node_modules/
+dist/
+build/
+.svelte-kit/
+.vite/
+
+# Local AI Models & Caches
+models/
+*.bin
+*.gguf
+*.onnx
+
+# Env & Local Secrets
+.env
+.env.*
+!.env.example
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
+*.tmp
