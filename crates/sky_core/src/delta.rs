@@ -1,5 +1,4 @@
-use crate::types::Point;
-use crate::types::Rect;
+use crate::types::{CapturedFrame, Point, Rect};
 
 /// Computes fast sampled pixel change ratio in [0.0, 1.0] across 4-byte RGBA/BGRA frames.
 #[must_use]
@@ -64,9 +63,53 @@ pub fn compute_crop_rect(target: Point, screen_w: u32, screen_h: u32, crop_size:
     }
 }
 
+/// Extracts a bounds-clamped sub-frame around `rect` for high-DPI verification without modifying format.
+#[must_use]
+pub fn crop_frame(frame: &CapturedFrame, rect: Rect) -> Option<CapturedFrame> {
+    if frame.width == 0 || frame.height == 0 || rect.width == 0 || rect.height == 0 {
+        return None;
+    }
+    let expected_len = (frame.width as usize)
+        .checked_mul(frame.height as usize)?
+        .checked_mul(4)?;
+    if frame.pixels.len() < expected_len {
+        return None;
+    }
+
+    let x0 = rect.x.max(0) as u32;
+    let y0 = rect.y.max(0) as u32;
+    if x0 >= frame.width || y0 >= frame.height {
+        return None;
+    }
+
+    let w = rect.width.min(frame.width - x0);
+    let h = rect.height.min(frame.height - y0);
+    if w == 0 || h == 0 {
+        return None;
+    }
+
+    let src_stride = (frame.width as usize) * 4;
+    let copy_bytes = (w as usize) * 4;
+    let mut pixels = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for row in y0..(y0 + h) {
+        let start = (row as usize) * src_stride + (x0 as usize) * 4;
+        pixels.extend_from_slice(&frame.pixels[start..start + copy_bytes]);
+    }
+
+    Some(CapturedFrame {
+        width: w,
+        height: h,
+        scale_factor: frame.scale_factor,
+        captured_at_ms: frame.captured_at_ms,
+        format: frame.format,
+        pixels,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::PixelFormat;
 
     #[test]
     fn identical_frames_skip_upload_and_changed_frames_trigger() {
@@ -97,5 +140,40 @@ mod tests {
         let r2 = compute_crop_rect(Point { x: 1915, y: 1075 }, 1920, 1080, 240);
         assert_eq!(r2.x, 1920 - 240);
         assert_eq!(r2.y, 1080 - 240);
+    }
+
+    #[test]
+    fn crop_frame_slices_expected_pixels() {
+        let mut pixels = vec![0u8; 10 * 10 * 4];
+        // Mark pixel (4, 3) uniquely.
+        let idx = (3 * 10 + 4) * 4;
+        pixels[idx] = 42;
+        pixels[idx + 1] = 99;
+        pixels[idx + 2] = 17;
+        pixels[idx + 3] = 255;
+
+        let frame = CapturedFrame {
+            width: 10,
+            height: 10,
+            scale_factor: 1.5,
+            captured_at_ms: 123,
+            format: PixelFormat::Bgra8,
+            pixels,
+        };
+        let cropped = crop_frame(
+            &frame,
+            Rect {
+                x: 3,
+                y: 2,
+                width: 4,
+                height: 4,
+            },
+        )
+        .expect("valid crop");
+        assert_eq!(cropped.width, 4);
+        assert_eq!(cropped.height, 4);
+        // Pixel (4,3) is now (1,1) inside the 4x4 crop.
+        let c_idx = (4 + 1) * 4;
+        assert_eq!(&cropped.pixels[c_idx..c_idx + 4], &[42, 99, 17, 255]);
     }
 }

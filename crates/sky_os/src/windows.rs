@@ -1,13 +1,18 @@
 use crate::{EnvironmentReport, OsDriver, OsError, PhysicalPoll, now_epoch_ms};
 use sky_core::{
-    ActionOutcome, ActionSpec, CapturedFrame, DisplayInfo, MouseButton, PixelFormat, Point, Rect,
-    SpeedProfile, UiNode, UiRole, WindowInfo, filter_interactive_nodes,
+    ActionOutcome, ActionSpec, CapturedFrame, DisplayInfo, MouseButton, OcrResult, OcrSpan,
+    PixelFormat, Point, Rect, SpeedProfile, UiNode, UiRole, WindowInfo, filter_interactive_nodes,
 };
+use std::borrow::Cow;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
+use windows::Globalization::Language;
+use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
+use windows::Media::Ocr::OcrEngine;
+use windows::Security::Cryptography::CryptographicBuffer;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
@@ -45,7 +50,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SetForegroundWindow,
     ShowWindow,
 };
-use windows::core::BOOL;
+use windows::core::{BOOL, HSTRING};
 
 #[derive(Debug, Default)]
 pub struct WindowsDriver;
@@ -111,6 +116,92 @@ impl OsDriver for WindowsDriver {
         .ok_or_else(|| OsError::Driver("No displays found to capture".to_string()))?;
 
         capture_rect(target.bounds, target.scale_factor)
+    }
+
+    fn ocr_frame(&self, frame: &CapturedFrame) -> Result<OcrResult, OsError> {
+        let started = Instant::now();
+        if frame.width == 0 || frame.height == 0 || frame.pixels.is_empty() {
+            return Err(OsError::Driver(
+                "Empty frame passed to WinRT OCR".to_string(),
+            ));
+        }
+
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+
+        let bgra: Cow<'_, [u8]> = if frame.format == PixelFormat::Bgra8 {
+            Cow::Borrowed(&frame.pixels)
+        } else {
+            let mut tmp = frame.pixels.clone();
+            for px in tmp.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+            Cow::Owned(tmp)
+        };
+
+        let ibuffer = CryptographicBuffer::CreateFromByteArray(bgra.as_ref())
+            .map_err(|e| OsError::Driver(format!("WinRT CryptographicBuffer failed: {e}")))?;
+        let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+            &ibuffer,
+            BitmapPixelFormat::Bgra8,
+            frame.width as i32,
+            frame.height as i32,
+            BitmapAlphaMode::Premultiplied,
+        )
+        .map_err(|e| OsError::Driver(format!("WinRT SoftwareBitmap failed: {e}")))?;
+
+        let engine = OcrEngine::TryCreateFromUserProfileLanguages()
+            .or_else(|_| {
+                let lang = Language::CreateLanguage(&HSTRING::from("en-US"))?;
+                OcrEngine::TryCreateFromLanguage(&lang)
+            })
+            .map_err(|e| OsError::Driver(format!("WinRT OcrEngine creation failed: {e}")))?;
+
+        let async_op = engine
+            .RecognizeAsync(&bitmap)
+            .map_err(|e| OsError::Driver(format!("WinRT RecognizeAsync failed: {e}")))?;
+        let result = async_op
+            .join()
+            .map_err(|e| OsError::Driver(format!("WinRT RecognizeAsync join failed: {e}")))?;
+
+        let lines = result
+            .Lines()
+            .map_err(|e| OsError::Driver(format!("WinRT OcrResult Lines failed: {e}")))?;
+
+        let mut line_texts = Vec::new();
+        let mut spans = Vec::new();
+        for line in &lines {
+            if let Ok(text) = line.Text() {
+                let s = text.to_string_lossy();
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    line_texts.push(trimmed.to_string());
+                }
+            }
+            if let Ok(words) = line.Words() {
+                for word in &words {
+                    if let (Ok(wt), Ok(rect)) = (word.Text(), word.BoundingRect()) {
+                        let text = wt.to_string_lossy().trim().to_string();
+                        if !text.is_empty() && rect.Width > 0.0 && rect.Height > 0.0 {
+                            spans.push(OcrSpan {
+                                text,
+                                bounds: Rect {
+                                    x: rect.X.round() as i32,
+                                    y: rect.Y.round() as i32,
+                                    width: rect.Width.round().max(1.0) as u32,
+                                    height: rect.Height.round().max(1.0) as u32,
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(OcrResult {
+            text: line_texts.join("\n"),
+            spans,
+            latency_ms: started.elapsed().as_millis() as u64,
+        })
     }
 
     fn list_windows(&self) -> Result<Vec<WindowInfo>, OsError> {
@@ -279,6 +370,7 @@ impl OsDriver for WindowsDriver {
             let rbtn = (GetAsyncKeyState(i32::from(VK_RBUTTON.0)) as u16 & 0x8000) != 0;
             PhysicalPoll {
                 esc_pressed: esc,
+                physical_key_pressed: esc,
                 cursor: Point { x: pt.x, y: pt.y },
                 mouse_button_down: lbtn || rbtn,
             }

@@ -1,11 +1,13 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
-use sky_ai::{encode_frame_for_model, format_ui_tree_summary};
-use sky_core::{
-    ActionSpec, FastCommand, MouseButton, OverlayCommand, OverlayTone, PixelFormat, Point, Rect,
-    RiskLevel, SafetyMode, SpeedProfile, classify_action, match_ui_node, parse_fast_command,
+use sky_ai::{
+    encode_crop_for_model, encode_frame_for_model, format_ocr_summary, format_ui_tree_summary,
 };
-use sky_os::create_driver;
+use sky_core::{
+    ActionSpec, FastCommand, OverlayCommand, OverlayTone, PixelFormat, Point, Rect, RiskLevel,
+    SafetyMode, SpeedProfile, classify_action, parse_fast_command,
+};
+use sky_os::{create_driver, resolve_fast_action};
 use sky_overlay::show_overlay_window;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -48,6 +50,22 @@ enum Commands {
     Capture {
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Run zero-LLM local OS OCR (WinRT Windows.Media.Ocr / Linux tesseract) on the primary display.
+    Ocr {
+        #[arg(long, default_value_t = 40)]
+        limit: usize,
+    },
+    /// List visible top-level windows with focus and bounds.
+    Windows,
+    /// Focus the first top-level window matching a title hint.
+    Focus { title: String },
+    /// Extract and encode a zoomed high-DPI crop around (x, y) for precision verification.
+    Crop {
+        x: i32,
+        y: i32,
+        #[arg(long, default_value_t = 240)]
+        size: u32,
     },
     /// Show a click-through tiny-skia highlight box on screen.
     Highlight {
@@ -145,6 +163,87 @@ fn main() {
                 }
             }
         }
+        Commands::Ocr { limit } => {
+            let t0 = Instant::now();
+            let frame = match driver.capture_screen(None) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("Capture error: {e}");
+                    std::process::exit(1);
+                }
+            };
+            match driver.ocr_frame(&frame) {
+                Ok(ocr) => {
+                    println!(
+                        "OCR extracted {} spans in {} ms (capture+ocr {} ms):\n{}",
+                        ocr.spans.len(),
+                        ocr.latency_ms,
+                        t0.elapsed().as_millis(),
+                        format_ocr_summary(&ocr.spans, limit)
+                    );
+                }
+                Err(e) => {
+                    eprintln!("OCR error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Commands::Windows => match driver.list_windows() {
+            Ok(wins) => {
+                for w in &wins {
+                    let focus_mark = if w.focused { "*" } else { " " };
+                    println!(
+                        "[{focus_mark}] {} ({}) @ ({},{} {}x{}) - {}",
+                        w.id,
+                        w.process_name,
+                        w.bounds.x,
+                        w.bounds.y,
+                        w.bounds.width,
+                        w.bounds.height,
+                        w.title
+                    );
+                }
+                println!("Total visible windows: {}", wins.len());
+            }
+            Err(e) => {
+                eprintln!("Windows list error: {e}");
+                std::process::exit(1);
+            }
+        },
+        Commands::Focus { title } => match driver.focus_window(&title) {
+            Ok(focused) => println!("Focus \"{title}\": {focused}"),
+            Err(e) => {
+                eprintln!("Focus error: {e}");
+                std::process::exit(1);
+            }
+        },
+        Commands::Crop { x, y, size } => {
+            let t0 = Instant::now();
+            let frame = match driver.capture_screen(None) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("Capture error: {e}");
+                    std::process::exit(1);
+                }
+            };
+            match encode_crop_for_model(&frame, Point { x, y }, size) {
+                Ok((rect, b64)) => {
+                    println!(
+                        "Crop rect=({},{},{}x{}) encoded {} base64 chars in {} ms",
+                        rect.x,
+                        rect.y,
+                        rect.width,
+                        rect.height,
+                        b64.len(),
+                        t0.elapsed().as_millis()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("Crop error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Commands::Highlight {
             x,
             y,
@@ -215,10 +314,6 @@ fn run_fast_command(driver: &dyn sky_os::OsDriver, raw: &str, mode: SafetyMode) 
 
     let spec = match cmd {
         FastCommand::Stop => ActionSpec::StopAll,
-        FastCommand::Scroll { dx, dy } => ActionSpec::Scroll { dx, dy },
-        FastCommand::Launch { target } => ActionSpec::LaunchApp { target },
-        FastCommand::Hotkey { keys } => ActionSpec::PressHotkey { keys },
-        FastCommand::Type { text } => ActionSpec::TypeText { text },
         FastCommand::HideNumbers => ActionSpec::ClearOverlay,
         FastCommand::ShowNumbers => {
             let nodes = driver.read_ui_tree(40).unwrap_or_default();
@@ -230,57 +325,16 @@ fn run_fast_command(driver: &dyn sky_os::OsDriver, raw: &str, mode: SafetyMode) 
                 "nodes": nodes,
             });
         }
-        FastCommand::ClickNumber { index } => {
-            let nodes = driver.read_ui_tree(80).unwrap_or_default();
-            let Some(node) = nodes.into_iter().find(|n| n.index == index) else {
+        other => match resolve_fast_action(driver, other) {
+            Ok(spec) => spec,
+            Err(err) => {
                 return json!({
                     "matched": true,
                     "executed": false,
-                    "error": format!("No UI node #{index} visible")
+                    "error": err,
                 });
-            };
-            let pt = node.bounds.center();
-            ActionSpec::Click {
-                x: pt.x,
-                y: pt.y,
-                button: MouseButton::Left,
-                count: 1,
-                target_label: Some(node.name),
             }
-        }
-        FastCommand::ClickLabel { label } => {
-            let nodes = driver.read_ui_tree(100).unwrap_or_default();
-            let Some(node) = match_ui_node(&nodes, &label) else {
-                return json!({
-                    "matched": true,
-                    "executed": false,
-                    "error": format!("No matching UI control found for \"{label}\"")
-                });
-            };
-            let pt = node.bounds.center();
-            ActionSpec::Click {
-                x: pt.x,
-                y: pt.y,
-                button: MouseButton::Left,
-                count: 1,
-                target_label: Some(node.name.clone()),
-            }
-        }
-        FastCommand::PointLabel { label } => {
-            let nodes = driver.read_ui_tree(100).unwrap_or_default();
-            let Some(node) = match_ui_node(&nodes, &label) else {
-                return json!({
-                    "matched": true,
-                    "executed": false,
-                    "error": format!("No matching UI control found for \"{label}\"")
-                });
-            };
-            ActionSpec::HighlightOverlay {
-                rect: node.bounds,
-                label: Some(node.name.clone()),
-                tone: OverlayTone::GuideCyan,
-            }
-        }
+        },
     };
 
     let decision = classify_action(&spec, None, mode);
@@ -393,6 +447,41 @@ fn run_mcp_server(driver: &dyn sky_os::OsDriver) {
                             "inputSchema": { "type": "object", "properties": {} }
                         },
                         {
+                            "name": "sky_ocr_screen",
+                            "description": "Run local OS OCR on primary display and return text + word bounding boxes.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": { "limit": { "type": "integer", "default": 80 } }
+                            }
+                        },
+                        {
+                            "name": "sky_capture_crop",
+                            "description": "Capture a zoomed native-DPI JPEG crop around a screen coordinate.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "x": { "type": "integer" },
+                                    "y": { "type": "integer" },
+                                    "size": { "type": "integer", "default": 240 }
+                                },
+                                "required": ["x", "y"]
+                            }
+                        },
+                        {
+                            "name": "sky_list_windows",
+                            "description": "List visible top-level windows across Windows/X11/Wayland.",
+                            "inputSchema": { "type": "object", "properties": {} }
+                        },
+                        {
+                            "name": "sky_focus_window",
+                            "description": "Focus the top-level window matching `title`.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": { "title": { "type": "string" } },
+                                "required": ["title"]
+                            }
+                        },
+                        {
                             "name": "sky_run_fast_command",
                             "description": "Execute a deterministic local voice/text command without an LLM.",
                             "inputSchema": {
@@ -454,6 +543,46 @@ fn handle_mcp_tool(driver: &dyn sky_os::OsDriver, name: &str, args: &Value) -> V
             },
             Err(e) => json!({ "error": e.to_string() }),
         },
+        "sky_ocr_screen" => {
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(80) as usize;
+            match driver.capture_screen(None) {
+                Ok(frame) => match driver.ocr_frame(&frame) {
+                    Ok(ocr) => {
+                        let spans: Vec<_> = ocr.spans.into_iter().take(limit).collect();
+                        json!({
+                            "text": ocr.text,
+                            "latency_ms": ocr.latency_ms,
+                            "spans": spans,
+                        })
+                    }
+                    Err(e) => json!({ "error": e.to_string() }),
+                },
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+        "sky_capture_crop" => {
+            let x = args.get("x").and_then(Value::as_i64).unwrap_or(0) as i32;
+            let y = args.get("y").and_then(Value::as_i64).unwrap_or(0) as i32;
+            let size = args.get("size").and_then(Value::as_u64).unwrap_or(240) as u32;
+            match driver.capture_screen(None) {
+                Ok(frame) => match encode_crop_for_model(&frame, Point { x, y }, size) {
+                    Ok((rect, b64)) => json!({ "rect": rect, "jpeg_base64": b64 }),
+                    Err(e) => json!({ "error": e.to_string() }),
+                },
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+        "sky_list_windows" => match driver.list_windows() {
+            Ok(windows) => json!({ "windows": windows }),
+            Err(e) => json!({ "error": e.to_string() }),
+        },
+        "sky_focus_window" => {
+            let title = args.get("title").and_then(Value::as_str).unwrap_or("");
+            match driver.focus_window(title) {
+                Ok(focused) => json!({ "focused": focused }),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
         "sky_run_fast_command" => {
             let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
             let mode = match args.get("safety").and_then(Value::as_str).unwrap_or("ask") {

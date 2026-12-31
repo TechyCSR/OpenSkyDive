@@ -1,6 +1,7 @@
 use sky_core::{
-    OverlayCommand, OverlayTone, Point, Rect, StopLatch, TakeoverGuard, UiNode, UiRole,
-    compute_frame_delta_ratio, filter_interactive_nodes, match_ui_node, parse_fast_command,
+    CapturedFrame, OcrSpan, OverlayCommand, OverlayTone, PixelFormat, Point, Rect, StopLatch,
+    TakeoverGuard, UiNode, UiRole, compute_crop_rect, compute_frame_delta_ratio, crop_frame,
+    filter_interactive_nodes, match_ocr_span, match_ui_node, parse_fast_command,
 };
 use sky_overlay::render_overlay;
 use std::time::Instant;
@@ -109,4 +110,49 @@ fn main() {
     assert!(!guard.detect_physical_takeover(Point { x: 750, y: 500 }, true, 1_300));
     assert!(guard.detect_physical_takeover(Point { x: 750, y: 500 }, false, 1_600));
     println!("[PASS] stop latch + 500ms talk takeover grace verified");
+
+    // 6. Tier-1.5 OCR span match & high-DPI frame crop throughput
+    let spans: Vec<OcrSpan> = (0..250)
+        .map(|i| OcrSpan {
+            text: if i == 180 {
+                "Submit".to_string()
+            } else {
+                format!("Word{i}")
+            },
+            bounds: Rect {
+                x: (i % 15) * 80,
+                y: (i / 15) * 32,
+                width: 70,
+                height: 22,
+            },
+        })
+        .collect();
+    let t_ocr = Instant::now();
+    for _ in 0..1_000 {
+        let hit = match_ocr_span(&spans, "submit").expect("ocr span hit");
+        assert_eq!(hit.text, "Submit");
+    }
+    println!(
+        "[PASS] ocr_span match (1k runs over {} spans): {} us total",
+        spans.len(),
+        t_ocr.elapsed().as_micros()
+    );
+
+    let full_frame = CapturedFrame {
+        width: 1920,
+        height: 1080,
+        scale_factor: 1.0,
+        captured_at_ms: 0,
+        format: PixelFormat::Bgra8,
+        pixels: vec![64u8; 1920 * 1080 * 4],
+    };
+    let t_crop = Instant::now();
+    let crop_rect = compute_crop_rect(Point { x: 960, y: 540 }, 1920, 1080, 240);
+    let cropped = crop_frame(&full_frame, crop_rect).expect("crop ok");
+    assert_eq!(cropped.width, 240);
+    assert_eq!(cropped.height, 240);
+    println!(
+        "[PASS] 240x240 high-DPI frame crop: {} us",
+        t_crop.elapsed().as_micros()
+    );
 }

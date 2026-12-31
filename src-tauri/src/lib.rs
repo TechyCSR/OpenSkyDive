@@ -1,18 +1,34 @@
 use serde::Serialize;
+use serde_json::{Value, json};
 use sky_core::{
-    ActionSpec, FastCommand, MouseButton, OverlayCommand, OverlayTone, Rect, RiskLevel, SafetyMode,
-    SpeedProfile, StopLatch, classify_action, match_ui_node, parse_fast_command,
+    ActionSpec, FastCommand, OverlayCommand, OverlayTone, Point, Rect, RiskLevel, SafetyMode,
+    SpeedProfile, StopLatch, TakeoverGuard, classify_action, parse_fast_command,
 };
-use sky_os::{EnvironmentReport, OsDriver, create_driver, now_epoch_ms};
+use sky_os::{
+    EnvironmentReport, InterruptWatchdog, OsDriver, create_shared_driver, now_epoch_ms,
+    resolve_fast_action, spawn_interrupt_watchdog,
+};
 use sky_overlay::{OverlayHandle, show_overlay_window};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tauri::State;
 
 struct AppState {
-    driver: Box<dyn OsDriver>,
+    driver: Arc<dyn OsDriver>,
     stop_latch: StopLatch,
+    takeover_guard: Arc<Mutex<TakeoverGuard>>,
+    automation_active: Arc<AtomicBool>,
     active_overlay: Mutex<Option<OverlayHandle>>,
+    _watchdog: InterruptWatchdog,
+}
+
+struct ActiveAutomationGuard<'a>(&'a AtomicBool);
+
+impl Drop for ActiveAutomationGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -35,6 +51,25 @@ struct CommandResult {
 #[tauri::command]
 fn sky_doctor(state: State<'_, AppState>) -> EnvironmentReport {
     state.driver.doctor()
+}
+
+#[tauri::command]
+fn sky_status(state: State<'_, AppState>) -> bool {
+    state.stop_latch.is_stopped()
+}
+
+#[tauri::command]
+fn sky_ocr_preview(state: State<'_, AppState>) -> Result<Value, String> {
+    let t0 = Instant::now();
+    let frame = state.driver.capture_screen(None).map_err(|e| e.to_string())?;
+    let ocr = state.driver.ocr_frame(&frame).map_err(|e| e.to_string())?;
+    let preview: String = ocr.text.lines().take(3).collect::<Vec<_>>().join(" | ");
+    Ok(json!({
+        "spanCount": ocr.spans.len(),
+        "ocrMs": ocr.latency_ms,
+        "totalMs": t0.elapsed().as_millis() as u64,
+        "preview": preview,
+    }))
 }
 
 #[tauri::command]
@@ -199,66 +234,30 @@ fn execute_spec(
         });
     }
 
-    let outcome = state
-        .driver
-        .dispatch_action(spec, speed)
-        .map_err(|e| e.to_string())?;
+    let outcome = {
+        if let Ok(mut guard) = state.takeover_guard.lock() {
+            let expected = match spec {
+                ActionSpec::MoveCursor { x, y } | ActionSpec::Click { x, y, .. } => {
+                    Point { x: *x, y: *y }
+                }
+                ActionSpec::Drag { to, .. } => *to,
+                _ => state.driver.poll_physical_input().cursor,
+            };
+            guard.set_expected_cursor(expected);
+        }
+        state.automation_active.store(true, Ordering::Release);
+        let _active_guard = ActiveAutomationGuard(&state.automation_active);
+        state
+            .driver
+            .dispatch_action(spec, speed)
+            .map_err(|e| e.to_string())?
+    };
     Ok(CommandResult {
         status: "executed".to_string(),
         message: outcome.message,
         latency_ms: t0.elapsed().as_millis() as u64,
         confirm: None,
     })
-}
-
-fn resolve_fast_action(driver: &dyn OsDriver, cmd: FastCommand) -> Result<ActionSpec, String> {
-    match cmd {
-        FastCommand::Scroll { dx, dy } => Ok(ActionSpec::Scroll { dx, dy }),
-        FastCommand::Launch { target } => Ok(ActionSpec::LaunchApp { target }),
-        FastCommand::Hotkey { keys } => Ok(ActionSpec::PressHotkey { keys }),
-        FastCommand::Type { text } => Ok(ActionSpec::TypeText { text }),
-        FastCommand::ClickNumber { index } => {
-            let nodes = driver.read_ui_tree(80).map_err(|e| e.to_string())?;
-            let node = nodes
-                .into_iter()
-                .find(|n| n.index == index)
-                .ok_or_else(|| format!("Control #{index} not found on screen"))?;
-            let center = node.bounds.center();
-            Ok(ActionSpec::Click {
-                x: center.x,
-                y: center.y,
-                button: MouseButton::Left,
-                count: 1,
-                target_label: Some(node.name),
-            })
-        }
-        FastCommand::ClickLabel { label } => {
-            let nodes = driver.read_ui_tree(100).map_err(|e| e.to_string())?;
-            let node = match_ui_node(&nodes, &label)
-                .ok_or_else(|| format!("No visible control matched \"{label}\""))?;
-            let center = node.bounds.center();
-            Ok(ActionSpec::Click {
-                x: center.x,
-                y: center.y,
-                button: MouseButton::Left,
-                count: 1,
-                target_label: Some(node.name.clone()),
-            })
-        }
-        FastCommand::PointLabel { label } => {
-            let nodes = driver.read_ui_tree(100).map_err(|e| e.to_string())?;
-            let node = match_ui_node(&nodes, &label)
-                .ok_or_else(|| format!("No visible control matched \"{label}\""))?;
-            Ok(ActionSpec::HighlightOverlay {
-                rect: node.bounds,
-                label: Some(node.name.clone()),
-                tone: OverlayTone::GuideCyan,
-            })
-        }
-        FastCommand::Stop | FastCommand::ShowNumbers | FastCommand::HideNumbers => {
-            Ok(ActionSpec::ClearOverlay)
-        }
-    }
 }
 
 fn primary_bounds(report: &EnvironmentReport) -> Rect {
@@ -278,10 +277,25 @@ fn primary_bounds(report: &EnvironmentReport) -> Rect {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let driver = create_shared_driver();
+    let stop_latch = StopLatch::new();
+    let takeover_guard = Arc::new(Mutex::new(TakeoverGuard::default()));
+    let automation_active = Arc::new(AtomicBool::new(false));
+    let watchdog = spawn_interrupt_watchdog(
+        Arc::clone(&driver),
+        stop_latch.clone(),
+        Arc::clone(&takeover_guard),
+        Arc::clone(&automation_active),
+        10,
+    );
+
     let state = AppState {
-        driver: create_driver(),
-        stop_latch: StopLatch::new(),
+        driver,
+        stop_latch,
+        takeover_guard,
+        automation_active,
         active_overlay: Mutex::new(None),
+        _watchdog: watchdog,
     };
 
     tauri::Builder::default()
@@ -289,6 +303,8 @@ pub fn run() {
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             sky_doctor,
+            sky_status,
+            sky_ocr_preview,
             sky_run_command,
             sky_approve_pending,
             sky_stop_all,

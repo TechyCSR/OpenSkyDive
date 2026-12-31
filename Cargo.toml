@@ -25,6 +25,13 @@ base64 = "0.22"
 tiny-skia = "0.12"
 clap = { version = "4.6", features = ["derive"] }
 windows = { version = "0.62", features = [
+  "Foundation",
+  "Foundation_Collections",
+  "Globalization",
+  "Graphics_Imaging",
+  "Media_Ocr",
+  "Security_Cryptography",
+  "Storage_Streams",
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",

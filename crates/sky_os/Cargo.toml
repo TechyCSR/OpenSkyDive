@@ -13,4 +13,6 @@ thiserror = { workspace = true }
 windows = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+serde_json = { workspace = true }
 x11rb = { workspace = true }
+zbus = "5"

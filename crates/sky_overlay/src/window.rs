@@ -223,22 +223,179 @@ mod win_impl {
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use super::*;
+    use x11rb::connection::Connection;
+    use x11rb::protocol::shape::{self, ConnectionExt as ShapeExt};
+    use x11rb::protocol::xproto::{
+        ClipOrdering, ColormapAlloc, ConnectionExt as XprotoExt, CreateGCAux, CreateWindowAux,
+        EventMask, ImageFormat, VisualClass, WindowClass,
+    };
 
     pub fn spawn_x11_overlay(
-        _bounds: Rect,
-        _buf: crate::renderer::OverlayBuffer,
+        bounds: Rect,
+        buf: crate::renderer::OverlayBuffer,
         duration_ms: u64,
         closed: Arc<AtomicBool>,
     ) -> Result<(), OverlayWindowError> {
-        // Wayland empty wl_region + X11 XShape window lifecycle hooks into compositor loop in Milestone 2.
+        let bgra = buf.to_bgra_premul();
+        let width = buf.width;
+        let height = buf.height;
+
         thread::spawn(move || {
+            let Ok((conn, screen_num)) = x11rb::connect(None) else {
+                wait_until_closed(duration_ms, &closed);
+                return;
+            };
+            let Some(screen) = conn.setup().roots.get(screen_num).cloned() else {
+                wait_until_closed(duration_ms, &closed);
+                return;
+            };
+
+            let (depth, visual_id) = pick_argb_or_root_visual(&screen);
+            let (Ok(win), Ok(gc), Ok(cmap)) =
+                (conn.generate_id(), conn.generate_id(), conn.generate_id())
+            else {
+                wait_until_closed(duration_ms, &closed);
+                return;
+            };
+
+            let cmap_ok = conn
+                .create_colormap(ColormapAlloc::NONE, cmap, screen.root, visual_id)
+                .is_ok();
+            let mut aux = CreateWindowAux::new()
+                .background_pixel(0)
+                .border_pixel(0)
+                .override_redirect(1)
+                .event_mask(EventMask::EXPOSURE);
+            if cmap_ok {
+                aux = aux.colormap(cmap);
+            }
+
+            if conn
+                .create_window(
+                    depth,
+                    win,
+                    screen.root,
+                    bounds.x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                    bounds.y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                    width.min(u32::from(u16::MAX)) as u16,
+                    height.min(u32::from(u16::MAX)) as u16,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    visual_id,
+                    &aux,
+                )
+                .is_err()
+            {
+                wait_until_closed(duration_ms, &closed);
+                return;
+            }
+
+            // Empty XShape INPUT region passes all mouse clicks/scrolls cleanly to the app below.
+            if conn
+                .extension_information(shape::X11_EXTENSION_NAME)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                let _ = conn.shape_rectangles(
+                    shape::SO::SET,
+                    shape::SK::INPUT,
+                    ClipOrdering::UNSORTED,
+                    win,
+                    0,
+                    0,
+                    &[],
+                );
+            }
+
+            let _ = conn.create_gc(gc, win, &CreateGCAux::new());
+            let _ = conn.map_window(win);
+            upload_bgra_strips(&conn, win, gc, depth, width, height, &bgra);
+            let _ = conn.flush();
+
             let start = std::time::Instant::now();
             while !closed.load(Ordering::Acquire)
                 && start.elapsed().as_millis() < u128::from(duration_ms)
             {
-                thread::sleep(Duration::from_millis(20));
+                let mut exposed = false;
+                while let Ok(Some(ev)) = conn.poll_for_event() {
+                    if matches!(ev, x11rb::protocol::Event::Expose(_)) {
+                        exposed = true;
+                    }
+                }
+                if exposed {
+                    upload_bgra_strips(&conn, win, gc, depth, width, height, &bgra);
+                    let _ = conn.flush();
+                }
+                thread::sleep(Duration::from_millis(16));
             }
+
+            let _ = conn.destroy_window(win);
+            let _ = conn.free_gc(gc);
+            if cmap_ok {
+                let _ = conn.free_colormap(cmap);
+            }
+            let _ = conn.flush();
         });
         Ok(())
+    }
+
+    fn wait_until_closed(duration_ms: u64, closed: &AtomicBool) {
+        let start = std::time::Instant::now();
+        while !closed.load(Ordering::Acquire)
+            && start.elapsed().as_millis() < u128::from(duration_ms)
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn pick_argb_or_root_visual(screen: &x11rb::protocol::xproto::Screen) -> (u8, u32) {
+        for d in &screen.allowed_depths {
+            if d.depth == 32 {
+                for vis in &d.visuals {
+                    if vis.class == VisualClass::TRUE_COLOR {
+                        return (32, vis.visual_id);
+                    }
+                }
+            }
+        }
+        (screen.root_depth, screen.root_visual)
+    }
+
+    fn upload_bgra_strips(
+        conn: &x11rb::rust_connection::RustConnection,
+        win: u32,
+        gc: u32,
+        depth: u8,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let stride = (width as usize) * 4;
+        let max_rows = 32u32;
+        let mut y = 0u32;
+        while y < height {
+            let chunk_h = max_rows.min(height - y);
+            let start = (y as usize) * stride;
+            let end = start + (chunk_h as usize) * stride;
+            if end <= bgra.len() {
+                let _ = conn.put_image(
+                    ImageFormat::Z_PIXMAP,
+                    win,
+                    gc,
+                    width.min(u32::from(u16::MAX)) as u16,
+                    chunk_h.min(u32::from(u16::MAX)) as u16,
+                    0,
+                    y.min(u32::from(i16::MAX as u32)) as i16,
+                    0,
+                    depth,
+                    &bgra[start..end],
+                );
+            }
+            y += chunk_h;
+        }
     }
 }

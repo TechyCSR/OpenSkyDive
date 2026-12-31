@@ -35,6 +35,26 @@ impl Rect {
             && p.x < self.x.saturating_add(self.width as i32)
             && p.y < self.y.saturating_add(self.height as i32)
     }
+
+    #[must_use]
+    pub fn union(self, other: Self) -> Self {
+        let left = self.x.min(other.x);
+        let top = self.y.min(other.y);
+        let right = self
+            .x
+            .saturating_add(self.width as i32)
+            .max(other.x.saturating_add(other.width as i32));
+        let bottom = self
+            .y
+            .saturating_add(self.height as i32)
+            .max(other.y.saturating_add(other.height as i32));
+        Self {
+            x: left,
+            y: top,
+            width: right.saturating_sub(left).max(0) as u32,
+            height: bottom.saturating_sub(top).max(0) as u32,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,4 +267,17 @@ pub struct ActionOutcome {
     pub executed: bool,
     pub latency_ms: u64,
     pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OcrSpan {
+    pub text: String,
+    pub bounds: Rect,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OcrResult {
+    pub text: String,
+    pub spans: Vec<OcrSpan>,
+    pub latency_ms: u64,
 }

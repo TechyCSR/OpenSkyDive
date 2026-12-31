@@ -30,14 +30,22 @@
     ready: boolean;
   }
 
+  interface OcrPreview {
+    spanCount: number;
+    ocrMs: number;
+    totalMs: number;
+    preview: string;
+  }
+
   let input = $state('');
-  let statusText = $state('Ask or say a command (Ctrl+Space)');
+  let statusText = $state('Ask or command (click X / scroll / show numbers)');
   let safetyMode = $state<SafetyMode>('ask_high_risk');
   let speedProfile = $state<SpeedProfile>('balanced');
   let busy = $state(false);
   let showDrawer = $state(false);
   let pendingConfirm = $state<ConfirmPrompt | null>(null);
   let doctor = $state<DoctorReport | null>(null);
+  let ocrInfo = $state<OcrPreview | null>(null);
   let lastLatencyMs = $state<number | null>(null);
 
   const hasTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -56,6 +64,20 @@
       doctor = await invokeCmd<DoctorReport>('sky_doctor');
     } catch {
       doctor = null;
+    }
+  }
+
+  async function scanLocalOcr() {
+    if (!hasTauri || busy) return;
+    busy = true;
+    try {
+      ocrInfo = await invokeCmd<OcrPreview>('sky_ocr_preview');
+      lastLatencyMs = ocrInfo.ocrMs;
+      statusText = `OCR read ${ocrInfo.spanCount} spans in ${ocrInfo.ocrMs} ms`;
+    } catch (err) {
+      statusText = err instanceof Error ? err.message : String(err);
+    } finally {
+      busy = false;
     }
   }
 
@@ -213,9 +235,21 @@
       </div>
 
       {#if doctor}
-        <div class="rounded-lg bg-black/35 border border-white/10 px-2.5 py-1.5 text-[10px] font-mono text-slate-300 space-y-0.5">
-          <div>{doctor.os} ({doctor.session_type} / {doctor.compositor}) · {doctor.display_count} display(s)</div>
+        <div class="rounded-lg bg-black/35 border border-white/10 px-2.5 py-1.5 text-[10px] font-mono text-slate-300 space-y-1">
+          <div class="flex items-center justify-between gap-2">
+            <span>{doctor.os} ({doctor.session_type} / {doctor.compositor}) · {doctor.display_count} display(s)</span>
+            <button
+              type="button"
+              onclick={scanLocalOcr}
+              class="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[10px] text-cyan-200 cursor-pointer shrink-0"
+            >
+              Scan OCR
+            </button>
+          </div>
           <div class="text-slate-400 truncate">UI: {doctor.ui_tree_backend} · Overlay: {doctor.overlay_backend}</div>
+          {#if ocrInfo}
+            <div class="text-emerald-300/90 truncate">OCR: {ocrInfo.spanCount} spans in {ocrInfo.ocrMs} ms · {ocrInfo.preview}</div>
+          {/if}
         </div>
       {/if}
     </div>
