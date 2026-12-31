@@ -1,0 +1,29 @@
+[workspace]
+
+[package]
+name = "openskydive-app"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["TechyCSR", "OpenSkyDive Contributors"]
+
+[lib]
+name = "openskydive_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sky_core = { path = "../crates/sky_core" }
+sky_os = { path = "../crates/sky_os" }
+sky_overlay = { path = "../crates/sky_overlay" }
+tauri = { version = "2", features = [] }
+tauri-plugin-global-shortcut = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
