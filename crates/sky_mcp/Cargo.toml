@@ -1,0 +1,19 @@
+[package]
+name = "sky_mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "openskydive"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+image = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sky_ai = { path = "../sky_ai" }
+sky_core = { path = "../sky_core" }
+sky_os = { path = "../sky_os" }
+sky_overlay = { path = "../sky_overlay" }

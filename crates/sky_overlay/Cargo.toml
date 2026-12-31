@@ -1,0 +1,17 @@
+[package]
+name = "sky_overlay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+sky_core = { path = "../sky_core" }
+thiserror = { workspace = true }
+tiny-skia = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { workspace = true }

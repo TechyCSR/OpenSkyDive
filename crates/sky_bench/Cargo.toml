@@ -1,0 +1,13 @@
+[package]
+name = "sky_bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sky_bench"
+path = "src/main.rs"
+
+[dependencies]
+sky_core = { path = "../sky_core" }
+sky_overlay = { path = "../sky_overlay" }

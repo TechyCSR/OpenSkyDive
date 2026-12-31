@@ -1,0 +1,12 @@
+[package]
+name = "sky_ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = { workspace = true }
+image = { workspace = true }
+serde = { workspace = true }
+sky_core = { path = "../sky_core" }
+thiserror = { workspace = true }
